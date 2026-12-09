@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Prueba · reconocedor de voz propio (Vosk)</title>
+<style>
+  :root { --red:#E23A34; --ink:#17150F; --muted:#6B655B; --line:#E6DDCC; --cream:#FAF6EE; --ok:#2F7D4F; --bad:#C0392B; --soft:#FFF7E0; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; background:var(--cream); color:var(--ink); line-height:1.45; }
+  main { max-width: 860px; margin: 0 auto; padding: 20px 18px 60px; display:flex; flex-direction:column; gap:16px; }
+  h1 { font-size: 1.5rem; margin: 0; } h1 em { font-style: normal; color: var(--red); }
+  h2 { font-size: 1.05rem; margin: 0 0 6px; }
+  .box { background:#fff; border:1px solid var(--line); border-radius:14px; padding:14px 16px; }
+  .note { background: var(--soft); border-color:#F3E2A9; font-size:.92rem; }
+  .estado { font-weight:600; }
+  .estado.ok { color: var(--ok); } .estado.mal { color: var(--bad); }
+  select, button { font: inherit; }
+  button { border:0; border-radius:999px; padding:12px 20px; font-weight:700; cursor:pointer; background:var(--ink); color:#fff; }
+  button.rojo { background: var(--red); }
+  button:disabled { opacity:.45; cursor: default; }
+  .fila { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+  .lectura { font-size: 1.35rem; line-height: 1.6; }
+  .parcial { color: var(--muted); min-height: 1.5em; font-style: italic; }
+  .cmp span { padding: 1px 3px; border-radius: 4px; margin: 0 1px; display:inline-block; }
+  .cmp .bien { background:#E3F3E8; color: var(--ok); }
+  .cmp .cambiada { background:#FBE3E0; color: var(--bad); font-weight:700; }
+  .cmp .omitida { background:#FBE3E0; color: var(--bad); text-decoration: line-through; }
+  .cmp .agregada { background:#EEE; color:#555; font-style: italic; }
+  .cmp small { display:block; font-size:.7rem; color:var(--muted); }
+  .kpis { display:flex; gap:18px; flex-wrap:wrap; font-size:.95rem; }
+  .kpis b { display:block; font-size:1.4rem; }
+  table { width:100%; border-collapse: collapse; font-size: .82rem; }
+  th, td { text-align:left; padding:4px 6px; border-top:1px solid var(--line); vertical-align: top; }
+  th { background: var(--ink); color:#fff; font-weight:600; }
+  .mini { font-size:.8rem; color:var(--muted); }
+  .medidor { height: 8px; background:#eee; border-radius: 99px; overflow:hidden; width: 160px; }
+  .medidor i { display:block; height:100%; width:0; background: var(--red); transition: width .08s; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Prueba de un <em>reconocedor de voz propio</em> para Voz</h1>
+
+  <div class="box note">
+    <b>Tu voz no sale de este equipo.</b> Esta página descarga una vez un modelo de voz en español (unos 40 MB) y
+    lo usa dentro del navegador para convertir la voz en texto. No envía audio ni texto a ningún servidor.
+    Es una prueba: no es Chispa ni guarda nada.
+  </div>
+
+  <div class="box">
+    <h2>1 · El modelo de voz</h2>
+    <p class="estado" id="estado">Preparando…</p>
+    <p class="mini" id="equipo"></p>
+  </div>
+
+  <div class="box">
+    <h2>2 · Leer en voz alta</h2>
+    <div class="fila">
+      <label for="texto">Texto:</label>
+      <select id="texto"></select>
+    </div>
+    <p class="lectura" id="lectura"></p>
+    <div class="fila">
+      <button id="leer" class="rojo" disabled>Empezar a leer</button>
+      <div class="medidor" aria-hidden="true"><i id="nivel"></i></div>
+      <span class="mini" id="micEstado"></span>
+    </div>
+    <p class="parcial" id="parcial"></p>
+    <div id="resultado"></div>
+  </div>
+
+  <div class="box" id="autoBox" hidden>
+    <h2>3 · Prueba automática con los audios de prueba</h2>
+    <p class="mini">Pasa los audios generados en esta PC por el mismo reconocedor, sin micrófono, y mide cuánto tarda.</p>
+    <div class="fila"><button id="auto" disabled>Correr la prueba automática</button> <span class="mini" id="autoEstado"></span></div>
+    <div id="autoTabla"></div>
+  </div>
+
+  <div class="box">
+    <h2>Resultados de este equipo</h2>
+    <p class="mini">Para comparar equipos: copia esto y envíalo.</p>
+    <div class="fila"><button id="copiar" disabled>Copiar resultados</button> <span class="mini" id="copiado"></span></div>
+  </div>
+</main>
+
+<script src="vosk.js"></script>
+<script>
+'use strict'
+const $ = (id) => document.getElementById(id)
+const REG = { equipo: {}, modelo: {}, lecturas: [], auto: null }
+window.__resultados = REG
+
+// ── Equipo ────────────────────────────────────────────────────────────────────
+function equipo() {
+  const ua = navigator.userAgent, tp = navigator.maxTouchPoints || 0
+  const mobile = navigator.userAgentData && navigator.userAgentData.mobile
+  let tipo = 'computadora'
+  if (/\bCrOS\b/.test(ua)) tipo = 'Chromebook'
+  else if (/iPhone|iPod/.test(ua)) tipo = 'celular'
+  else if (/iPad/.test(ua) || (/Macintosh/.test(ua) && tp > 1)) tipo = 'tableta (iPad)'
+  else if (/Android/.test(ua)) tipo = /Mobile/.test(ua) || mobile ? 'celular' : 'tableta'
+  else if (mobile || /Mobi/.test(ua)) tipo = 'celular'
+  const nav = /Edg\//.test(ua) ? 'Edge' : /CriOS|Chrome\//.test(ua) ? 'Chrome' : /Firefox|FxiOS/.test(ua) ? 'Firefox' : /Safari/.test(ua) ? 'Safari' : 'otro'
+  return { tipo, navegador: nav, nucleos: navigator.hardwareConcurrency || null, memoriaGB: navigator.deviceMemory || null, ua }
+}
+REG.equipo = equipo()
+$('equipo').textContent = `Equipo: ${REG.equipo.tipo} · navegador: ${REG.equipo.navegador} · núcleos: ${REG.equipo.nucleos ?? '¿?'}${REG.equipo.memoriaGB ? ` · memoria: ${REG.equipo.memoriaGB} GB` : ''}`
+
+// ── Textos ────────────────────────────────────────────────────────────────────
+let TEXTOS = []
+async function cargarTextos() {
+  TEXTOS = (await (await fetch('casos.json')).json()).textos
+  $('texto').innerHTML = TEXTOS.map((t, i) => `<option value="${i}">${t.titulo} (${t.ciclo === 'primaria-baja' ? '1.° a 3.°' : '4.° a 6.°'})</option>`).join('')
+  $('texto').onchange = mostrarTexto
+  mostrarTexto()
+}
+function mostrarTexto() { $('lectura').textContent = TEXTOS[$('texto').value].texto; $('resultado').innerHTML = ''; $('parcial').textContent = '' }
+
+// ── Comparar lo leído con el texto (palabra por palabra) ─────────────────────
+const norm = (w) => w.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-zñ0-9]/g, '')
+const palabras = (s) => s.split(/\s+/).map((w) => ({ w, n: norm(w) })).filter((x) => x.n)
+function comparar(esperado, oido) {
+  const a = palabras(esperado), b = palabras(oido)
+  const n = a.length, m = b.length
+  const D = Array.from({ length: n + 1 }, (_, i) => Array.from({ length: m + 1 }, (_, j) => (i === 0 ? j : j === 0 ? i : 0)))
+  for (let i = 1; i <= n; i++) for (let j = 1; j <= m; j++) {
+    D[i][j] = Math.min(D[i - 1][j] + 1, D[i][j - 1] + 1, D[i - 1][j - 1] + (a[i - 1].n === b[j - 1].n ? 0 : 1))
+  }
+  const ops = []; let i = n, j = m
+  while (i > 0 || j > 0) {
+    // Una palabra igual se toma primero; en un empate, «omitida» antes que «cambiada»: si la lectura se cortó, lo
+    // que falta al final queda como no leído (y no se empareja con la última palabra oída).
+    const igual = i > 0 && j > 0 && a[i - 1].n === b[j - 1].n
+    if (igual && D[i][j] === D[i - 1][j - 1]) { ops.push({ t: 'bien', w: a[i - 1].w, o: b[j - 1].w }); i--; j-- }
+    else if (i > 0 && D[i][j] === D[i - 1][j] + 1) { ops.push({ t: 'omitida', w: a[i - 1].w }); i-- }
+    else if (i > 0 && j > 0 && D[i][j] === D[i - 1][j - 1] + 1) { ops.push({ t: 'cambiada', w: a[i - 1].w, o: b[j - 1].w }); i--; j-- }
+    else { ops.push({ t: 'agregada', o: b[j - 1].w }); j-- }
+  }
+  ops.reverse()
+  // Lo que falta al final no es error: no llegó (como en Voz).
+  let k = ops.length - 1
+  while (k >= 0 && ops[k].t === 'omitida') { ops[k].t = 'sinLeer'; k-- }
+  return { ops, total: n, bien: ops.filter((x) => x.t === 'bien').length, leidas: ops.filter((x) => x.t !== 'agregada' && x.t !== 'sinLeer').length }
+}
+function pintarComparacion(c) {
+  return '<p class="lectura cmp">' + c.ops.map((x) => {
+    if (x.t === 'bien') return `<span class="bien">${x.w}</span>`
+    if (x.t === 'cambiada') return `<span class="cambiada">${x.w}<small>oyó «${x.o}»</small></span>`
+    if (x.t === 'omitida') return `<span class="omitida">${x.w}</span>`
+    if (x.t === 'sinLeer') return `<span class="mini">${x.w}</span>`
+    return `<span class="agregada">+${x.o}</span>`
+  }).join(' ') + '</p>'
+}
+
+// ── El modelo ─────────────────────────────────────────────────────────────────
+let MODELO = null
+async function cargarModelo() {
+  const t0 = performance.now()
+  $('estado').textContent = 'Descargando y preparando el modelo de voz (unos 40 MB; la primera vez puede tardar)…'
+  try {
+    MODELO = await Vosk.createModel(new URL('modelo-es.tar.gz', location.href).href)
+    MODELO.on('error', (m) => console.error('modelo', m.error))
+    const s = (performance.now() - t0) / 1000
+    REG.modelo = { segundosCarga: Math.round(s * 10) / 10 }
+    $('estado').textContent = `Listo: el modelo cargó en ${s.toFixed(1)} s.`
+    $('estado').className = 'estado ok'
+    $('leer').disabled = false
+    $('copiar').disabled = false
+    if (location.hostname === 'localhost' || location.hostname === '127.0.0.1') { $('autoBox').hidden = false; $('auto').disabled = false }
+  } catch (e) {
+    REG.modelo = { error: String(e) }
+    $('estado').textContent = 'No se pudo cargar el modelo de voz en este navegador: ' + e
+    $('estado').className = 'estado mal'
+  }
+}
+
+// Un reconocedor nuevo. El worker de vosk-browser responde a CADA trozo de audio con un evento («result» o
+// «partialresult»), en orden; así que cuando llegaron tantos eventos como trozos se mandaron, el siguiente «result»
+// es el final que pidió retrieveFinalResult.
+function nuevoReconocedor(rate, onParcial) {
+  const rec = new MODELO.KaldiRecognizer(rate)
+  rec.setWords(true)
+  const trozos = []
+  let enviados = 0, recibidos = 0, esperandoFinal = false, listo = false, resolver = null
+  const cerrar = (final) => {
+    listo = true
+    trozos.push(final)
+    const words = trozos.flatMap((r) => r.result || [])
+    const texto = trozos.map((r) => r.text).filter(Boolean).join(' ').trim()
+    try { rec.remove() } catch {}
+    resolver({ texto, words })
+  }
+  rec.on('result', (m) => {
+    if (listo) return
+    if (esperandoFinal && recibidos >= enviados) return cerrar(m.result)
+    recibidos++
+    trozos.push(m.result)
+  })
+  rec.on('partialresult', (m) => {
+    if (listo) return
+    recibidos++
+    if (onParcial) onParcial(m.result.partial)
+  })
+  return {
+    rec,
+    aceptar: (buf, r) => { enviados++; rec.acceptWaveformFloat(buf, r) },
+    terminar: () => new Promise((res) => { resolver = res; esperandoFinal = true; rec.retrieveFinalResult() }),
+  }
+}
+
+// ── Micrófono ─────────────────────────────────────────────────────────────────
+let MIC = null
+async function empezar() {
+  const idx = $('texto').value
+  $('resultado').innerHTML = ''
+  $('parcial').textContent = ''
+  // Safari (iPad) solo deja sonar un AudioContext creado en el mismo toque: se crea antes de esperar el permiso.
+  const ctx = new (window.AudioContext || window.webkitAudioContext)()
+  let stream
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 }, video: false })
+    if (ctx.state === 'suspended') await ctx.resume()
+  } catch (e) {
+    $('micEstado').textContent = 'No se pudo abrir el micrófono: ' + (e && e.name ? e.name : e)
+    ctx.close()
+    return
+  }
+  const r = nuevoReconocedor(ctx.sampleRate, (p) => { $('parcial').textContent = p })
+  const fuente = ctx.createMediaStreamSource(stream)
+  const nodo = ctx.createScriptProcessor(4096, 1, 1)
+  nodo.onaudioprocess = (ev) => {
+    const d = ev.inputBuffer.getChannelData(0)
+    let s = 0; for (let i = 0; i < d.length; i += 16) s += d[i] * d[i]
+    $('nivel').style.width = Math.min(100, Math.sqrt(s / (d.length / 16)) * 400) + '%'
+    r.aceptar(new Float32Array(d), ctx.sampleRate)
+  }
+  fuente.connect(nodo); nodo.connect(ctx.destination)
+  MIC = { stream, ctx, nodo, fuente, r, idx, t0: performance.now() }
+  $('leer').textContent = 'Terminé'
+  $('micEstado').textContent = 'Escuchando… lee el texto en voz alta.'
+}
+async function terminar() {
+  const m = MIC; MIC = null
+  m.nodo.onaudioprocess = null
+  m.fuente.disconnect(); m.nodo.disconnect()
+  m.stream.getTracks().forEach((t) => t.stop())
+  const segGrabados = (performance.now() - m.t0) / 1000
+  $('leer').disabled = true
+  $('micEstado').textContent = 'Revisando…'
+  $('nivel').style.width = '0'
+  const t1 = performance.now()
+  const fin = await m.r.terminar()
+  const espera = (performance.now() - t1) / 1000
+  await m.ctx.close()
+  const t = TEXTOS[m.idx]
+  const c = comparar(t.texto, fin.texto)
+  const habla = fin.words.length ? fin.words[fin.words.length - 1].end - fin.words[0].start : segGrabados
+  const pcpm = habla > 0 ? Math.round((c.bien / habla) * 60) : 0
+  const prec = c.leidas ? Math.round((100 * c.bien) / c.leidas) : 0
+  $('resultado').innerHTML =
+    `<div class="kpis"><div><b>${prec} %</b>palabras bien</div><div><b>${pcpm}</b>palabras correctas por minuto</div>` +
+    `<div><b>${Math.max(0, espera).toFixed(1)} s</b>en revisar tras «Terminé»</div></div>` + pintarComparacion(c) +
+    `<p class="mini">Lo que oyó: «${fin.texto || '(nada)'}»</p>`
+  $('parcial').textContent = ''
+  $('micEstado').textContent = ''
+  $('leer').textContent = 'Empezar a leer'
+  $('leer').disabled = false
+  REG.lecturas.push({ texto: t.id, oido: fin.texto, precision: prec, pcpm, segundosHablando: Math.round(habla * 10) / 10, esperaTrasTermine: Math.round(Math.max(0, espera) * 10) / 10 })
+}
+$('leer').onclick = () => (MIC ? terminar() : empezar())
+
+// ── Prueba automática (solo en esta PC, con los audios de ../audios) ──────────
+async function auto() {
+  $('auto').disabled = true
+  const q = new URLSearchParams(location.search)
+  const man = await (await fetch('../audios/manifiesto.json')).json()
+  const lista = man.filter((a) => (q.get('todos') ? true : a.variante === 'limpia' && a.velocidad === 'normal'))
+  const ctx = new (window.AudioContext || window.webkitAudioContext)()
+  const filas = []
+  let totA = 0, totP = 0
+  for (const [n, a] of lista.entries()) {
+    $('autoEstado').textContent = `${n + 1} de ${lista.length}: ${a.id}`
+    const buf = await ctx.decodeAudioData(await (await fetch(`../audios/${a.id}.wav`)).arrayBuffer())
+    const d = buf.getChannelData(0)
+    const r = nuevoReconocedor(buf.sampleRate)
+    const t0 = performance.now()
+    for (let i = 0; i < d.length; i += 4096) r.aceptar(d.slice(i, i + 4096), buf.sampleRate)
+    const fin = await r.terminar()
+    const proc = (performance.now() - t0) / 1000
+    totA += buf.duration; totP += proc
+    const c = comparar(a.esperado, fin.texto)
+    filas.push({ id: a.id, version: a.version, segundosAudio: Math.round(buf.duration * 10) / 10, segundosProceso: Math.round(proc * 100) / 100, bien: c.bien, palabras: c.total, oido: fin.texto })
+  }
+  await ctx.close()
+  REG.auto = { audios: filas.length, segundosAudio: Math.round(totA), segundosProceso: Math.round(totP * 10) / 10, segundosPorSegundoDeAudio: Math.round((totP / totA) * 1000) / 1000, filas }
+  $('autoEstado').textContent = `Listo: ${Math.round(totA)} s de audio en ${totP.toFixed(1)} s (${(totP / totA).toFixed(3)} s por segundo de audio).`
+  $('autoTabla').innerHTML = '<table><tr><th>Audio</th><th>Audio (s)</th><th>Proceso (s)</th><th>Bien</th></tr>' +
+    filas.map((f) => `<tr><td>${f.id}</td><td>${f.segundosAudio}</td><td>${f.segundosProceso}</td><td>${f.bien} de ${f.palabras}</td></tr>`).join('') + '</table>'
+  $('auto').disabled = false
+}
+$('auto').onclick = () => auto()
+
+$('copiar').onclick = async () => {
+  const txt = JSON.stringify({ equipo: REG.equipo, modelo: REG.modelo, lecturas: REG.lecturas, auto: REG.auto && { ...REG.auto, filas: undefined } }, null, 1)
+  try { await navigator.clipboard.writeText(txt); $('copiado').textContent = 'Copiado.' } catch { $('copiado').textContent = txt }
+}
+
+cargarTextos().then(cargarModelo)
+</script>
+</body>
+</html>

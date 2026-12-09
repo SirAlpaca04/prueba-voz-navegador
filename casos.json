@@ -1,0 +1,89 @@
+{
+  "nota": "Los 4 textos de primaria de Voz (lib/voice/content/texts.ts) y, para cada uno, una lectura con 6 errores puestos a propósito: 4 palabras cambiadas, 1 omitida y 1 agregada. «errores» dice cuáles, para poder medir si el reconocedor los detecta.",
+  "textos": [
+    {
+      "id": "es-pb-1",
+      "titulo": "La semilla de Rosa",
+      "ciclo": "primaria-baja",
+      "texto": "Rosa encontró una semilla en el patio de su casa. La puso en una lata con tierra y le echó un poco de agua. Cada mañana la miraba antes de ir al colegio. Un lunes vio una hojita verde. Rosa sonrió y dijo: ¡Hola, plantita, ya despertaste!",
+      "conErrores": "Rosa encontraba una semilla en el pato de su casa. La puso en una lata con tierra y le echó poco de agua. Cada mañana la miraba antes de ir al escuela. Un lunes vio una hoja verde. Rosa sonrió y dijo: ¡Hola, plantita, ya te despertaste!",
+      "errores": {
+        "cambiadas": [
+          "encontró",
+          "patio",
+          "colegio",
+          "hojita"
+        ],
+        "omitidas": [
+          "un"
+        ],
+        "agregadas": [
+          "te"
+        ]
+      }
+    },
+    {
+      "id": "es-pb-2",
+      "titulo": "Toby y la lluvia",
+      "ciclo": "primaria-baja",
+      "texto": "Toby es un perro pequeño y muy curioso. Cuando empieza a llover, corre a la ventana para mirar las gotas. Le gusta escuchar el ruido del agua sobre el techo. Cuando sale el sol, Toby baja al jardín y salta en los charcos. ¡Qué perro tan feliz!",
+      "conErrores": "Toby es un perro pequeño y muy curiosa. Cuando empiece a llover, corre a la ventana para mirar las gatas. Le gusta escuchar el ruido del agua sobre techo. Cuando sale el sol, Toby baja al jardín y salta en los charcos grandes. ¡Qué pero tan feliz!",
+      "errores": {
+        "cambiadas": [
+          "curioso",
+          "empieza",
+          "gotas",
+          "perro (el último)"
+        ],
+        "omitidas": [
+          "el (sobre el techo)"
+        ],
+        "agregadas": [
+          "grandes"
+        ]
+      }
+    },
+    {
+      "id": "es-pa-1",
+      "titulo": "El cóndor de los Andes",
+      "ciclo": "primaria-alta",
+      "texto": "El cóndor andino es una de las aves voladoras más grandes del mundo. Con las alas abiertas puede medir más de tres metros. Casi no necesita aletear: aprovecha las corrientes de aire caliente que suben por las montañas y planea durante horas. Vive en las zonas altas de los Andes y se alimenta de animales muertos; por eso ayuda a mantener limpio su ambiente. En el Perú se le puede observar en el cañón del Colca, en Arequipa.",
+      "conErrores": "El cóndor andino es una de las aves voladores más grandes del mundo. Con las alas abiertas puede medir más de tres metro. Casi no necesita aleta: aprovecha las corrientes de aire caliente suben por las montañas y planea durante horas. Vive en las zonas altas de los Andes y se alimenta de animales muertos; por eso ayuda a mantener muy limpio su ambiente. En el Perú se le puede buscar en el cañón del Colca, en Arequipa.",
+      "errores": {
+        "cambiadas": [
+          "voladoras",
+          "metros",
+          "aletear",
+          "observar"
+        ],
+        "omitidas": [
+          "que"
+        ],
+        "agregadas": [
+          "muy"
+        ]
+      }
+    },
+    {
+      "id": "es-pa-2",
+      "titulo": "La idea de Mateo",
+      "ciclo": "primaria-alta",
+      "texto": "El sábado, la plaza del barrio se llenó de colores. Había puestos de frutas, panes recién horneados y juegos para los más pequeños. Mateo y su abuela vendían chicha morada, pero al principio nadie se acercaba. Entonces Mateo tuvo una idea: pintó un cartel grande que decía «Chicha fresquita, hecha con cariño». Poco a poco llegaron los vecinos. Al final de la tarde no quedaba ni una gota, y la abuela le guiñó un ojo.",
+      "conErrores": "El sábado, la plaza del barrio se llenó de colores. Había puestos de frutas, panes recién hornados y juegos para los más pequeños. Mateo y su abuela venden chicha morada, pero al principio nadie se acercaba. Entonces Mateo tuvo una idea: pinta un cartel que decía «Chicha fresquita, hecha con cariño». Poco a poco llegaron todos los vecinas. Al final de la tarde no quedaba ni una gota, y la abuela le guiñó un ojo.",
+      "errores": {
+        "cambiadas": [
+          "horneados",
+          "vendían",
+          "pintó",
+          "vecinos"
+        ],
+        "omitidas": [
+          "grande"
+        ],
+        "agregadas": [
+          "todos"
+        ]
+      }
+    }
+  ]
+}
