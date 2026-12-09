@@ -155,12 +155,28 @@ function pintarComparacion(c) {
 
 // ── El modelo ─────────────────────────────────────────────────────────────────
 let MODELO = null
+// Vosk.createModel solo escucha «load»: si la descarga o el almacenamiento fallan, el worker manda «error» y la
+// promesa se queda colgada para siempre (la página parecía «no hacer nada»). Por eso se escuchan los dos eventos,
+// y también la caída del worker, y mientras tanto se muestra el tiempo que va.
+function abrirModelo(url) {
+  return new Promise((resolve, reject) => {
+    const m = new Vosk.Model(url)
+    m.on('load', (msg) => (msg.result ? resolve(m) : reject(new Error('el modelo no se pudo preparar'))))
+    m.on('error', (msg) => reject(new Error(msg.error || 'error del reconocedor')))
+    m.worker.addEventListener('error', (ev) => reject(new Error('el reconocedor se cerró (' + (ev.message || 'quizá falta memoria') + ')')))
+  })
+}
 async function cargarModelo() {
   const t0 = performance.now()
-  $('estado').textContent = 'Descargando y preparando el modelo de voz (unos 40 MB; la primera vez puede tardar)…'
+  const base = 'Descargando y preparando el modelo de voz (unos 40 MB; la primera vez puede tardar)…'
+  $('estado').textContent = base
+  const reloj = setInterval(() => {
+    const s = Math.round((performance.now() - t0) / 1000)
+    $('estado').textContent = `${base} ${s} s` + (s >= 120 ? ' · Si no termina, puede que la conexión se cortó o que el equipo no tiene memoria suficiente.' : '')
+  }, 1000)
   try {
-    MODELO = await Vosk.createModel(new URL('modelo-es.tar.gz', location.href).href)
-    MODELO.on('error', (m) => console.error('modelo', m.error))
+    MODELO = await abrirModelo(new URL('modelo-es.tar.gz', location.href).href)
+    clearInterval(reloj)
     const s = (performance.now() - t0) / 1000
     REG.modelo = { segundosCarga: Math.round(s * 10) / 10 }
     $('estado').textContent = `Listo: el modelo cargó en ${s.toFixed(1)} s.`
@@ -169,8 +185,10 @@ async function cargarModelo() {
     $('copiar').disabled = false
     if (location.hostname === 'localhost' || location.hostname === '127.0.0.1') { $('autoBox').hidden = false; $('auto').disabled = false }
   } catch (e) {
-    REG.modelo = { error: String(e) }
-    $('estado').textContent = 'No se pudo cargar el modelo de voz en este navegador: ' + e
+    clearInterval(reloj)
+    REG.modelo = { error: String(e), segundos: Math.round((performance.now() - t0) / 1000) }
+    $('copiar').disabled = false
+    $('estado').textContent = 'No se pudo cargar el modelo de voz en este navegador: ' + (e && e.message ? e.message : e)
     $('estado').className = 'estado mal'
   }
 }
