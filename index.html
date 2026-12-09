@@ -52,6 +52,7 @@
     <h2>1 · El modelo de voz</h2>
     <p class="estado" id="estado">Preparando…</p>
     <p class="mini" id="equipo"></p>
+    <p class="mini" id="nucleos"></p>
   </div>
 
   <div class="box">
@@ -72,7 +73,7 @@
 
   <div class="box" id="autoBox" hidden>
     <h2>3 · Prueba automática con los audios de prueba</h2>
-    <p class="mini">Pasa los audios generados en esta PC por el mismo reconocedor, sin micrófono, y mide cuánto tarda.</p>
+    <p class="mini">Pasa los audios generados en esta PC por el mismo corte en pausas y reparto entre núcleos, sin micrófono, y mide cuánto tarda.</p>
     <div class="fila"><button id="auto" disabled>Correr la prueba automática</button> <span class="mini" id="autoEstado"></span></div>
     <div id="autoTabla"></div>
   </div>
@@ -153,81 +154,243 @@ function pintarComparacion(c) {
   }).join(' ') + '</p>'
 }
 
-// ── El modelo ─────────────────────────────────────────────────────────────────
-let MODELO = null
+// ── Los modelos: una copia por núcleo ─────────────────────────────────────────
+// En un celular sencillo, un solo núcleo procesa la voz unas 3 veces más lento de lo que se habla. Por eso la
+// lectura se corta en las pausas y cada trozo va a la copia del modelo que tenga menos trabajo pendiente: varias
+// copias trabajan a la vez, cada una en su propio núcleo. Cada copia ocupa memoria: en equipos de 2 GB se usan 3.
+const Q = new URLSearchParams(location.search)
+const LOCAL = location.hostname === 'localhost' || location.hostname === '127.0.0.1'
+function elegirNucleos() {
+  const pedido = parseInt(Q.get('nucleos'), 10)
+  if (pedido >= 1 && pedido <= 8) return { n: pedido, como: 'elegido en la dirección' }
+  const c = navigator.hardwareConcurrency || 2, mem = navigator.deviceMemory || 4
+  return { n: Math.max(1, Math.min(mem <= 2 ? 3 : 4, c - 1)), como: 'automático' }
+}
+let MODELOS = []
+
 // Vosk.createModel solo escucha «load»: si la descarga o el almacenamiento fallan, el worker manda «error» y la
-// promesa se queda colgada para siempre (la página parecía «no hacer nada»). Por eso se escuchan los dos eventos,
-// y también la caída del worker, y mientras tanto se muestra el tiempo que va.
+// promesa se queda colgada para siempre (la página parecía «no hacer nada»). Por eso se escuchan los dos eventos y
+// la caída del worker. Si una copia se cae después (por ejemplo, por falta de memoria), sus trozos fallan con aviso.
 function abrirModelo(url) {
   return new Promise((resolve, reject) => {
     const m = new Vosk.Model(url)
+    m.pend = 0; m.activos = new Set(); m.muerto = false; m.segundos = 0; m.ultimo = 0
     m.on('load', (msg) => (msg.result ? resolve(m) : reject(new Error('el modelo no se pudo preparar'))))
     m.on('error', (msg) => reject(new Error(msg.error || 'error del reconocedor')))
-    m.worker.addEventListener('error', (ev) => reject(new Error('el reconocedor se cerró (' + (ev.message || 'quizá falta memoria') + ')')))
+    m.worker.addEventListener('error', (ev) => {
+      const e = new Error('una copia del modelo se cerró (' + (ev.message || 'quizá falta memoria') + ')')
+      m.muerto = true
+      for (const w of m.activos) w.fallar(e)
+      reject(e)
+    })
   })
 }
 async function cargarModelo() {
   const t0 = performance.now()
-  const base = 'Descargando y preparando el modelo de voz (unos 40 MB; la primera vez puede tardar)…'
+  const { n, como } = elegirNucleos()
+  let base = 'Descargando y preparando el modelo de voz (unos 40 MB; la primera vez puede tardar)…'
   $('estado').textContent = base
   const reloj = setInterval(() => {
     const s = Math.round((performance.now() - t0) / 1000)
     $('estado').textContent = `${base} ${s} s` + (s >= 120 ? ' · Si no termina, puede que la conexión se cortó o que el equipo no tiene memoria suficiente.' : '')
   }, 1000)
+  const url = new URL('modelo-es.tar.gz', location.href).href
+  const fallos = []
   try {
-    MODELO = await abrirModelo(new URL('modelo-es.tar.gz', location.href).href)
+    // La primera copia descarga el modelo y lo guarda en el navegador; las demás lo leen de ahí, a la vez.
+    MODELOS = [await abrirModelo(url)]
+    if (n > 1) {
+      base = `Preparando ${n} copias del modelo, una por núcleo…`
+      const otros = await Promise.allSettled(Array.from({ length: n - 1 }, () => abrirModelo(url)))
+      for (const r of otros) r.status === 'fulfilled' ? MODELOS.push(r.value) : fallos.push(String(r.reason && r.reason.message || r.reason))
+    }
     clearInterval(reloj)
     const s = (performance.now() - t0) / 1000
-    REG.modelo = { segundosCarga: Math.round(s * 10) / 10 }
-    $('estado').textContent = `Listo: el modelo cargó en ${s.toFixed(1)} s.`
+    REG.modelo = { segundosCarga: Math.round(s * 10) / 10, nucleosPedidos: n, nucleosListos: MODELOS.length, como, fallos }
+    $('estado').textContent = `Listo: el modelo cargó en ${s.toFixed(1)} s y trabaja con ${MODELOS.length} ${MODELOS.length === 1 ? 'núcleo' : 'núcleos'} a la vez.` + (fallos.length ? ` (${fallos.length} copia(s) no cargaron: ${fallos[0]})` : '')
     $('estado').className = 'estado ok'
     $('leer').disabled = false
     $('copiar').disabled = false
-    if (location.hostname === 'localhost' || location.hostname === '127.0.0.1') { $('autoBox').hidden = false; $('auto').disabled = false }
+    if (LOCAL) { $('autoBox').hidden = false; $('auto').disabled = false }
   } catch (e) {
     clearInterval(reloj)
-    REG.modelo = { error: String(e), segundos: Math.round((performance.now() - t0) / 1000) }
+    REG.modelo = { error: String(e && e.message || e), segundos: Math.round((performance.now() - t0) / 1000), nucleosPedidos: n }
     $('copiar').disabled = false
     $('estado').textContent = 'No se pudo cargar el modelo de voz en este navegador: ' + (e && e.message ? e.message : e)
     $('estado').className = 'estado mal'
   }
+  $('nucleos').innerHTML = 'Probar con: ' + [1, 2, 3, 4].map((k) => {
+    const u = new URL(location.href); u.searchParams.set('nucleos', k)
+    return k === n ? `<b>${k}</b>` : `<a href="${u.href}">${k}</a>`
+  }).join(' · ') + ' núcleos. Si la página se cierra sola, prueba con menos.'
 }
 
-// Un reconocedor nuevo. El worker de vosk-browser responde a CADA trozo de audio con un evento («result» o
-// «partialresult»), en orden; así que cuando llegaron tantos eventos como trozos se mandaron, el siguiente «result»
-// es el final que pidió retrieveFinalResult.
-function nuevoReconocedor(rate, onParcial) {
-  const rec = new MODELO.KaldiRecognizer(rate)
+// ── Un reconocedor por trozo de lectura ───────────────────────────────────────
+// El worker de vosk-browser responde a CADA trozo de audio con un evento («result» o «partialresult»), en orden;
+// así que cuando llegaron tantos eventos como trozos se mandaron, el siguiente «result» es el final que pidió
+// retrieveFinalResult. Con eso también se sabe cuánto audio le falta revisar a cada copia del modelo.
+const PROG = { total: 0, hecho: 0 }
+function nuevoReconocedor(modelo, rate, onParcial) {
+  const rec = new modelo.KaldiRecognizer(rate)
   rec.setWords(true)
-  const trozos = []
-  let enviados = 0, recibidos = 0, esperandoFinal = false, listo = false, resolver = null
+  const trozos = [], cola = []
+  let enviados = 0, recibidos = 0, esperandoFinal = false, listo = false, resolver = null, rechazar = null, error = null
+  const vuelta = () => { const s = cola.shift() || 0; modelo.pend -= s; modelo.segundos += s; PROG.hecho += s; modelo.ultimo = performance.now() }
+  const w = {
+    aceptar(buf, r) {
+      if (listo) return
+      if (modelo.pend <= 0.01) modelo.ultimo = performance.now()
+      enviados++; const s = buf.length / r; cola.push(s); modelo.pend += s; PROG.total += s
+      rec.acceptWaveformFloat(buf, r)
+    },
+    terminar() {
+      if (error) return Promise.reject(error)
+      return new Promise((res, rej) => { resolver = res; rechazar = rej; esperandoFinal = true; rec.retrieveFinalResult() })
+    },
+    fallar(e) {
+      if (listo) return
+      listo = true; error = e; modelo.activos.delete(w)
+      while (cola.length) vuelta()
+      if (rechazar) rechazar(e)
+    },
+  }
   const cerrar = (final) => {
     listo = true
     trozos.push(final)
-    const words = trozos.flatMap((r) => r.result || [])
-    const texto = trozos.map((r) => r.text).filter(Boolean).join(' ').trim()
+    modelo.activos.delete(w)
     try { rec.remove() } catch {}
-    resolver({ texto, words })
+    resolver({ texto: trozos.map((r) => r.text).filter(Boolean).join(' ').trim(), words: trozos.flatMap((r) => r.result || []) })
   }
   rec.on('result', (m) => {
     if (listo) return
     if (esperandoFinal && recibidos >= enviados) return cerrar(m.result)
-    recibidos++
-    trozos.push(m.result)
+    recibidos++; vuelta(); trozos.push(m.result)
   })
   rec.on('partialresult', (m) => {
     if (listo) return
-    recibidos++
+    recibidos++; vuelta()
     if (onParcial) onParcial(m.result.partial)
   })
-  return {
-    rec,
-    aceptar: (buf, r) => { enviados++; rec.acceptWaveformFloat(buf, r) },
-    terminar: () => new Promise((res) => { resolver = res; esperandoFinal = true; rec.retrieveFinalResult() }),
-  }
+  rec.on('error', (m) => w.fallar(new Error((m && m.error) || 'error del reconocedor')))
+  modelo.activos.add(w)
+  return w
 }
 
-// ── Micrófono ─────────────────────────────────────────────────────────────────
+// ── Cortar la lectura en las pausas y repartir los trozos ─────────────────────
+// Se mide el volumen de cada bloque de audio (unos 85 ms). Un bloque es «pausa» si queda muy por debajo de la voz de
+// los últimos segundos: menos del 12 % de los bloques más fuertes y menos de 4 veces el ruido de fondo. Cuando el
+// trozo ya tiene 2,5 s y llega una pausa de 0,3 s (0,15 s después de 8 s), el corte se hace al volver la voz: el
+// silencio queda en el trozo viejo y la palabra nueva empieza entera en el trozo nuevo. A los 15 s se corta igual.
+// Cada trozo guarda su audio: si la copia del modelo que lo revisa se traba, se revisa de nuevo en otra.
+// Al reconocedor el audio se le manda de medio segundo en medio segundo: en el navegador cada envío tiene un costo
+// fijo, y con bloques de 85 ms el proceso tardaba el doble.
+const ENVIO_S = 0.5
+function unir(bs) { const n = bs.reduce((a, b) => a + b.length, 0), o = new Float32Array(n); let k = 0; for (const b of bs) { o.set(b, k); k += b.length } return o }
+function percentil(xs, p) { const s = [...xs].sort((a, b) => a - b); return s[Math.floor(p * (s.length - 1))] || 0 }
+const vivos = () => MODELOS.filter((m) => !m.muerto)
+function nuevoLector(rate, onParcial) {
+  const piezas = []
+  let actual = null, tiempo = 0, silencio = 0, cortarAlHablar = false, ultimo = -1
+  const hist = []
+  const asignar = (p) => {
+    const ms = vivos()
+    if (!ms.length) throw new Error('no queda ninguna copia del modelo funcionando')
+    const modelo = ms.reduce((a, b) => (b.pend < a.pend ? b : a))
+    p.modelo = MODELOS.indexOf(modelo)
+    p.rec = nuevoReconocedor(modelo, rate, (t) => { if (p.i >= ultimo) { ultimo = p.i; onParcial && onParcial(t) } })
+    const paso = Math.round(rate * ENVIO_S), todo = unir(p.bloques.slice(0, p.enviados))
+    for (let k = 0; k < todo.length; k += paso) p.rec.aceptar(todo.subarray(k, k + paso), rate)
+  }
+  const enviar = (p, todos) => {
+    const sinEnviar = p.bloques.length - p.enviados
+    const seg = p.bloques.slice(p.enviados).reduce((a, b) => a + b.length, 0) / rate
+    if (!sinEnviar || (!todos && seg < ENVIO_S)) return
+    p.rec.aceptar(unir(p.bloques.slice(p.enviados)), rate)
+    p.enviados = p.bloques.length
+  }
+  const abrir = () => { actual = { i: piezas.length, inicio: tiempo, dur: 0, bloques: [], enviados: 0, intentos: 0 }; piezas.push(actual); asignar(actual) }
+  const resultadoDe = async (p) => {
+    for (;;) {
+      try { return await p.rec.terminar() } catch (e) {
+        p.intentos++
+        if (p.intentos > 2 || !vivos().length) throw e
+        asignar(p)
+      }
+    }
+  }
+  const cerrar = () => { enviar(actual, true); actual.promesa = resultadoDe(actual); actual.promesa.catch(() => {}); actual = null; cortarAlHablar = false; silencio = 0 }
+  return {
+    piezas,
+    trozo(buf) {
+      if (!buf.length) return 0
+      let s = 0; for (let k = 0; k < buf.length; k++) s += buf[k] * buf[k]
+      const rms = Math.sqrt(s / buf.length)
+      hist.push(rms); if (hist.length > 64) hist.shift()
+      const umbral = Math.max(0.003, Math.min(percentil(hist, 0.9) * 0.12, percentil(hist, 0.1) * 4))
+      const callado = rms < umbral
+      const dur = buf.length / rate
+      if (actual && cortarAlHablar && !callado) cerrar()
+      if (!actual) abrir()
+      actual.bloques.push(buf); enviar(actual, false); actual.dur += dur; tiempo += dur
+      silencio = callado ? silencio + dur : 0
+      if (!cortarAlHablar && actual.dur >= 2.5 && silencio >= (actual.dur < 8 ? 0.3 : 0.15)) cortarAlHablar = true
+      if (actual.dur >= 15) cerrar()
+      return rms
+    },
+    async terminar() {
+      if (actual) cerrar()
+      const rs = await Promise.all(piezas.map((g) => g.promesa))
+      const words = rs.flatMap((r, k) => r.words.map((x) => ({ ...x, start: x.start + piezas[k].inicio, end: x.end + piezas[k].inicio })))
+      return { texto: rs.map((r) => r.texto).filter(Boolean).join(' ').trim(), words, segundosAudio: tiempo, reintentos: piezas.reduce((a, p) => a + p.intentos, 0) }
+    },
+  }
+}
+// Vigilante: si una copia tiene audio pendiente y no responde en 15 s, se trabó. Se cierra y sus trozos pasan a otra.
+setInterval(() => {
+  const ahora = performance.now()
+  for (const m of vivos()) {
+    if (m.pend > 0.01 && ahora - m.ultimo > 15000) {
+      m.muerto = true
+      try { m.worker.terminate() } catch {}
+      const e = new Error('una copia del modelo se trabó y se cerró')
+      for (const w of [...m.activos]) w.fallar(e)
+      console.warn('copia trabada', MODELOS.indexOf(m))
+    }
+  }
+}, 2000)
+
+// ── Captura del micrófono ─────────────────────────────────────────────────────
+// Con AudioWorklet el audio se toma en el hilo de audio, sin depender de que la página esté libre (en un celular
+// lento, el método antiguo, ScriptProcessor, puede perder pedazos). Si no existe, se usa el antiguo.
+const CAPTURA_JS = `class Captura extends AudioWorkletProcessor {
+  constructor() { super(); this.b = new Float32Array(4096); this.n = 0
+    this.port.onmessage = () => { this.port.postMessage({ fin: true, datos: this.b.slice(0, this.n) }); this.n = 0 } }
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0]
+    if (ch) for (let i = 0; i < ch.length; i++) { this.b[this.n++] = ch[i]; if (this.n === 4096) { this.port.postMessage({ datos: this.b }, [this.b.buffer]); this.b = new Float32Array(4096); this.n = 0 } }
+    return true
+  }
+}
+registerProcessor('captura', Captura)`
+async function capturar(ctx, fuente, alTrozo) {
+  if (ctx.audioWorklet && window.AudioWorkletNode) {
+    try {
+      const url = URL.createObjectURL(new Blob([CAPTURA_JS], { type: 'text/javascript' }))
+      await ctx.audioWorklet.addModule(url)
+      const nodo = new AudioWorkletNode(ctx, 'captura', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] })
+      let alFin = null
+      nodo.port.onmessage = (ev) => { if (ev.data.datos.length) alTrozo(ev.data.datos); if (ev.data.fin && alFin) alFin() }
+      fuente.connect(nodo); nodo.connect(ctx.destination)
+      return { metodo: 'AudioWorklet', parar: () => new Promise((res) => { alFin = res; nodo.port.postMessage('fin'); setTimeout(res, 1000) }).then(() => { fuente.disconnect(); nodo.disconnect() }) }
+    } catch (e) { console.warn('AudioWorklet no disponible', e) }
+  }
+  const nodo = ctx.createScriptProcessor(4096, 1, 1)
+  nodo.onaudioprocess = (ev) => alTrozo(new Float32Array(ev.inputBuffer.getChannelData(0)))
+  fuente.connect(nodo); nodo.connect(ctx.destination)
+  return { metodo: 'ScriptProcessor', parar: async () => { nodo.onaudioprocess = null; fuente.disconnect(); nodo.disconnect() } }
+}
+
+// ── Leer en voz alta ──────────────────────────────────────────────────────────
 let MIC = null
 async function empezar() {
   const idx = $('texto').value
@@ -235,65 +398,100 @@ async function empezar() {
   $('parcial').textContent = ''
   // Safari (iPad) solo deja sonar un AudioContext creado en el mismo toque: se crea antes de esperar el permiso.
   const ctx = new (window.AudioContext || window.webkitAudioContext)()
-  let stream
+  let stream = null, fuente, simulado = null
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 }, video: false })
+    if (LOCAL && Q.get('simular')) {
+      // Solo en esta PC: un audio de prueba suena en tiempo real por el mismo camino que el micrófono.
+      const id = `${TEXTOS[idx].id}_${Q.get('simular')}`
+      const buf = await ctx.decodeAudioData(await (await fetch(`../audios/${id}.wav`)).arrayBuffer())
+      fuente = ctx.createBufferSource(); fuente.buffer = buf; simulado = { id, fuente }
+    } else {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 }, video: false })
+      fuente = ctx.createMediaStreamSource(stream)
+    }
     if (ctx.state === 'suspended') await ctx.resume()
   } catch (e) {
     $('micEstado').textContent = 'No se pudo abrir el micrófono: ' + (e && e.name ? e.name : e)
     ctx.close()
     return
   }
-  const r = nuevoReconocedor(ctx.sampleRate, (p) => { $('parcial').textContent = p })
-  const fuente = ctx.createMediaStreamSource(stream)
-  const nodo = ctx.createScriptProcessor(4096, 1, 1)
-  nodo.onaudioprocess = (ev) => {
-    const d = ev.inputBuffer.getChannelData(0)
-    let s = 0; for (let i = 0; i < d.length; i += 16) s += d[i] * d[i]
-    $('nivel').style.width = Math.min(100, Math.sqrt(s / (d.length / 16)) * 400) + '%'
-    r.aceptar(new Float32Array(d), ctx.sampleRate)
-  }
-  fuente.connect(nodo); nodo.connect(ctx.destination)
-  MIC = { stream, ctx, nodo, fuente, r, idx, t0: performance.now() }
+  PROG.total = 0; PROG.hecho = 0
+  const lector = nuevoLector(ctx.sampleRate, (p) => { $('parcial').textContent = p })
+  let muestras = 0
+  const cap = await capturar(ctx, fuente, (d) => {
+    muestras += d.length
+    try { const rms = lector.trozo(d); $('nivel').style.width = Math.min(100, rms * 400) + '%' } catch (e) { $('micEstado').textContent = e.message }
+  })
+  MIC = { stream, ctx, cap, lector, idx, t0: performance.now(), muestras: () => muestras, simulado }
+  if (simulado) { simulado.fuente.onended = () => { if (MIC) terminar() }; simulado.fuente.start() }
   $('leer').textContent = 'Terminé'
   $('micEstado').textContent = 'Escuchando… lee el texto en voz alta.'
+  MIC.reloj = setInterval(() => {
+    const falta = Math.max(0, PROG.total - PROG.hecho)
+    $('micEstado').textContent = `Escuchando… lee el texto en voz alta. (Revisado ${PROG.hecho.toFixed(0)} de ${PROG.total.toFixed(0)} s)` + (falta > 3 ? ` · va ${falta.toFixed(0)} s atrás` : '')
+  }, 500)
 }
 async function terminar() {
   const m = MIC; MIC = null
-  m.nodo.onaudioprocess = null
-  m.fuente.disconnect(); m.nodo.disconnect()
-  m.stream.getTracks().forEach((t) => t.stop())
-  const segGrabados = (performance.now() - m.t0) / 1000
+  clearInterval(m.reloj)
+  const segReloj = (performance.now() - m.t0) / 1000
+  await m.cap.parar()
+  if (m.stream) m.stream.getTracks().forEach((t) => t.stop())
+  if (m.simulado) try { m.simulado.fuente.stop() } catch {}
   $('leer').disabled = true
-  $('micEstado').textContent = 'Revisando…'
   $('nivel').style.width = '0'
+  const pendienteAlTerminar = Math.max(0, PROG.total - PROG.hecho)
+  const reloj = setInterval(() => {
+    const p = PROG.total ? Math.min(100, Math.round((100 * PROG.hecho) / PROG.total)) : 100
+    $('micEstado').textContent = `Revisando… ${p} %`
+  }, 300)
   const t1 = performance.now()
-  const fin = await m.r.terminar()
+  let fin
+  try { fin = await m.lector.terminar() } catch (e) {
+    clearInterval(reloj)
+    m.ctx.close()
+    $('micEstado').textContent = 'No se pudo revisar la lectura: ' + e.message
+    REG.lecturas.push({ texto: TEXTOS[m.idx].id, error: e.message, nucleos: MODELOS.length })
+    $('leer').textContent = 'Empezar a leer'; $('leer').disabled = false
+    return
+  }
+  clearInterval(reloj)
   const espera = (performance.now() - t1) / 1000
   await m.ctx.close()
   const t = TEXTOS[m.idx]
   const c = comparar(t.texto, fin.texto)
-  const habla = fin.words.length ? fin.words[fin.words.length - 1].end - fin.words[0].start : segGrabados
+  const habla = fin.words.length ? fin.words[fin.words.length - 1].end - fin.words[0].start : segReloj
   const pcpm = habla > 0 ? Math.round((c.bien / habla) * 60) : 0
   const prec = c.leidas ? Math.round((100 * c.bien) / c.leidas) : 0
+  const segAudio = m.muestras() / m.ctx.sampleRate
   $('resultado').innerHTML =
     `<div class="kpis"><div><b>${prec} %</b>palabras bien</div><div><b>${pcpm}</b>palabras correctas por minuto</div>` +
-    `<div><b>${Math.max(0, espera).toFixed(1)} s</b>en revisar tras «Terminé»</div></div>` + pintarComparacion(c) +
-    `<p class="mini">Lo que oyó: «${fin.texto || '(nada)'}»</p>`
+    `<div><b>${espera.toFixed(1)} s</b>en revisar tras «Terminé»</div></div>` + pintarComparacion(c) +
+    `<p class="mini">Lo que oyó: «${fin.texto || '(nada)'}» · ${m.lector.piezas.length} trozos repartidos en ${MODELOS.length} ${MODELOS.length === 1 ? 'núcleo' : 'núcleos'}.</p>`
   $('parcial').textContent = ''
   $('micEstado').textContent = ''
   $('leer').textContent = 'Empezar a leer'
   $('leer').disabled = false
-  REG.lecturas.push({ texto: t.id, oido: fin.texto, precision: prec, pcpm, segundosHablando: Math.round(habla * 10) / 10, esperaTrasTermine: Math.round(Math.max(0, espera) * 10) / 10 })
+  REG.lecturas.push({
+    texto: t.id, oido: fin.texto, precision: prec, pcpm,
+    segundosHablando: Math.round(habla * 10) / 10, esperaTrasTermine: Math.round(espera * 10) / 10,
+    nucleos: MODELOS.length, trozos: m.lector.piezas.length, reintentos: fin.reintentos, captura: m.cap.metodo, hz: m.ctx.sampleRate,
+    // Si el audio recibido es bastante menos que el tiempo de reloj, el micrófono perdió pedazos.
+    segundosReloj: Math.round(segReloj * 10) / 10, segundosAudioRecibido: Math.round(segAudio * 10) / 10,
+    atrasoAlTerminar: Math.round(pendienteAlTerminar * 10) / 10,
+    segundosPorNucleo: MODELOS.map((x) => Math.round(x.segundos * 10) / 10),
+    ...(m.simulado ? { simulado: m.simulado.id } : {}),
+  })
+  MODELOS.forEach((x) => { x.segundos = 0 })
 }
 $('leer').onclick = () => (MIC ? terminar() : empezar())
 
 // ── Prueba automática (solo en esta PC, con los audios de ../audios) ──────────
+// Pasa cada audio por el mismo corte en pausas y reparto, lo más rápido posible, y mide cuánto tarda.
 async function auto() {
   $('auto').disabled = true
-  const q = new URLSearchParams(location.search)
   const man = await (await fetch('../audios/manifiesto.json')).json()
-  const lista = man.filter((a) => (q.get('todos') ? true : a.variante === 'limpia' && a.velocidad === 'normal'))
+  const lista = man.filter((a) => (Q.get('todos') ? true : a.variante === 'limpia' && a.velocidad === 'normal'))
   const ctx = new (window.AudioContext || window.webkitAudioContext)()
   const filas = []
   let totA = 0, totP = 0
@@ -301,20 +499,23 @@ async function auto() {
     $('autoEstado').textContent = `${n + 1} de ${lista.length}: ${a.id}`
     const buf = await ctx.decodeAudioData(await (await fetch(`../audios/${a.id}.wav`)).arrayBuffer())
     const d = buf.getChannelData(0)
-    const r = nuevoReconocedor(buf.sampleRate)
+    PROG.total = 0; PROG.hecho = 0
+    const lector = nuevoLector(buf.sampleRate)
     const t0 = performance.now()
-    for (let i = 0; i < d.length; i += 4096) r.aceptar(d.slice(i, i + 4096), buf.sampleRate)
-    const fin = await r.terminar()
+    // Bloques de 85 ms, como los del micrófono, para que el corte en pausas sea el mismo.
+    const paso = Math.round(buf.sampleRate * 0.085)
+    for (let i = 0; i < d.length; i += paso) lector.trozo(d.slice(i, i + paso))
+    const fin = await lector.terminar()
     const proc = (performance.now() - t0) / 1000
     totA += buf.duration; totP += proc
     const c = comparar(a.esperado, fin.texto)
-    filas.push({ id: a.id, version: a.version, segundosAudio: Math.round(buf.duration * 10) / 10, segundosProceso: Math.round(proc * 100) / 100, bien: c.bien, palabras: c.total, oido: fin.texto })
+    filas.push({ id: a.id, version: a.version, segundosAudio: Math.round(buf.duration * 10) / 10, segundosProceso: Math.round(proc * 100) / 100, trozos: lector.piezas.length, reintentos: fin.reintentos, bien: c.bien, palabras: c.total, oido: fin.texto, palabrasConTiempo: fin.words })
   }
   await ctx.close()
-  REG.auto = { audios: filas.length, segundosAudio: Math.round(totA), segundosProceso: Math.round(totP * 10) / 10, segundosPorSegundoDeAudio: Math.round((totP / totA) * 1000) / 1000, filas }
-  $('autoEstado').textContent = `Listo: ${Math.round(totA)} s de audio en ${totP.toFixed(1)} s (${(totP / totA).toFixed(3)} s por segundo de audio).`
-  $('autoTabla').innerHTML = '<table><tr><th>Audio</th><th>Audio (s)</th><th>Proceso (s)</th><th>Bien</th></tr>' +
-    filas.map((f) => `<tr><td>${f.id}</td><td>${f.segundosAudio}</td><td>${f.segundosProceso}</td><td>${f.bien} de ${f.palabras}</td></tr>`).join('') + '</table>'
+  REG.auto = { nucleos: MODELOS.length, audios: filas.length, segundosAudio: Math.round(totA), segundosProceso: Math.round(totP * 10) / 10, segundosPorSegundoDeAudio: Math.round((totP / totA) * 1000) / 1000, filas }
+  $('autoEstado').textContent = `Listo: ${Math.round(totA)} s de audio en ${totP.toFixed(1)} s (${(totP / totA).toFixed(3)} s por segundo de audio) con ${MODELOS.length} núcleos.`
+  $('autoTabla').innerHTML = '<table><tr><th>Audio</th><th>Audio (s)</th><th>Proceso (s)</th><th>Trozos</th><th>Bien</th></tr>' +
+    filas.map((f) => `<tr><td>${f.id}</td><td>${f.segundosAudio}</td><td>${f.segundosProceso}</td><td>${f.trozos}</td><td>${f.bien} de ${f.palabras}</td></tr>`).join('') + '</table>'
   $('auto').disabled = false
 }
 $('auto').onclick = () => auto()
