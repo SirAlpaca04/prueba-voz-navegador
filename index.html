@@ -34,6 +34,9 @@
   th, td { text-align:left; padding:4px 6px; border-top:1px solid var(--line); vertical-align: top; }
   th { background: var(--ink); color:#fff; font-weight:600; }
   .mini { font-size:.8rem; color:var(--muted); }
+  .req { padding:8px 10px; border-radius:10px; background:#F2F2F2; }
+  .req:empty { display:none; }
+  .req.bien { background:#E3F3E8; } .req.espera { background:#FFF3D6; } .req.no { background:#FBE3E0; }
   .medidor { height: 8px; background:#eee; border-radius: 99px; overflow:hidden; width: 160px; }
   .medidor i { display:block; height:100%; width:0; background: var(--red); transition: width .08s; }
 </style>
@@ -52,6 +55,7 @@
     <h2>1 · El modelo de voz</h2>
     <p class="estado" id="estado">Preparando…</p>
     <p class="mini" id="equipo"></p>
+    <p class="req" id="requisitos"></p>
     <p class="mini" id="nucleos"></p>
   </div>
 
@@ -154,23 +158,41 @@ function pintarComparacion(c) {
   }).join(' ') + '</p>'
 }
 
-// ── Los modelos: una copia por núcleo ─────────────────────────────────────────
-// En un celular sencillo, un solo núcleo procesa la voz unas 3 veces más lento de lo que se habla. Por eso la
-// lectura se corta en las pausas y cada trozo va a la copia del modelo que tenga menos trabajo pendiente: varias
-// copias trabajan a la vez, cada una en su propio núcleo. Cada copia ocupa memoria: en equipos de 2 GB se usan 3.
+// ── Configuración según el equipo ─────────────────────────────────────────────
+// Cada celular es distinto: unos procesan la voz más rápido de lo que se habla y otros 3 veces más lento; unos
+// tienen 2 GB de memoria y otros 8. Por eso, al abrir, la página mide el equipo y decide:
+//   - cuántas copias del modelo carga (cada una ocupa unos 70 MB; con 2 GB, 3 copias agotaron la memoria);
+//   - cuántas trabajan MIENTRAS se lee (pocas: si se ocupan todos los núcleos, el micrófono pierde pedacitos);
+//   - y al tocar «Terminé» trabajan TODAS, para que la espera sea corta.
+// Para comparar, en la dirección se puede fijar ?nucleos=N (copias) y ?leyendo=K (copias mientras se lee).
 const Q = new URLSearchParams(location.search)
 const LOCAL = location.hostname === 'localhost' || location.hostname === '127.0.0.1'
-function elegirNucleos() {
-  const pedido = parseInt(Q.get('nucleos'), 10)
-  if (pedido >= 1 && pedido <= 8) return { n: pedido, como: 'elegido en la dirección' }
-  const c = navigator.hardwareConcurrency || 2, mem = navigator.deviceMemory || 4
-  return { n: Math.max(1, Math.min(mem <= 2 ? 3 : 4, c - 1)), como: 'automático' }
-}
+const CONF = { copias: 1, leyendo: 1, velocidad: null, como: 'automático' }
 let MODELOS = []
+const vivos = () => MODELOS.filter((m) => !m.muerto)
+function topeMemoria() {
+  const mem = navigator.deviceMemory
+  return !mem ? 3 : mem <= 2 ? 2 : mem <= 4 ? 3 : 4
+}
+function decidir(velocidad) {
+  const nucleos = navigator.hardwareConcurrency || 2
+  const pedido = parseInt(Q.get('nucleos'), 10), pedidoLeyendo = parseInt(Q.get('leyendo'), 10)
+  let copias, como = 'automático'
+  if (pedido >= 1 && pedido <= 8) { copias = pedido; como = 'elegido en la dirección' }
+  else {
+    copias = Math.max(1, Math.min(4, nucleos - 1, topeMemoria()))
+    if (velocidad <= 0.3) copias = Math.min(copias, 2) // equipo rápido: con 2 sobra y se ahorra memoria
+  }
+  // Mientras se lee: 1 copia si sola alcanza (revisa más rápido de lo que se habla); si no, 2, y nunca más de la
+  // cuarta parte de los núcleos, para dejar al micrófono y al navegador trabajar.
+  let leyendo = velocidad <= 0.7 ? 1 : Math.max(1, Math.min(2, Math.floor(nucleos / 4)))
+  if (pedidoLeyendo >= 1) leyendo = pedidoLeyendo
+  return { copias, leyendo: Math.min(leyendo, copias), velocidad, como }
+}
 
 // Vosk.createModel solo escucha «load»: si la descarga o el almacenamiento fallan, el worker manda «error» y la
 // promesa se queda colgada para siempre (la página parecía «no hacer nada»). Por eso se escuchan los dos eventos y
-// la caída del worker. Si una copia se cae después (por ejemplo, por falta de memoria), sus trozos fallan con aviso.
+// la caída del worker.
 function abrirModelo(url) {
   return new Promise((resolve, reject) => {
     const m = new Vosk.Model(url)
@@ -178,16 +200,37 @@ function abrirModelo(url) {
     m.on('load', (msg) => (msg.result ? resolve(m) : reject(new Error('el modelo no se pudo preparar'))))
     m.on('error', (msg) => reject(new Error(msg.error || 'error del reconocedor')))
     m.worker.addEventListener('error', (ev) => {
-      const e = new Error('una copia del modelo se cerró (' + (ev.message || 'quizá falta memoria') + ')')
-      m.muerto = true
-      for (const w of m.activos) w.fallar(e)
-      reject(e)
+      romperModelo(m, new Error('una copia del modelo se cerró (' + (ev.message || 'quizá falta memoria') + ')'))
+      reject(new Error('una copia del modelo se cerró'))
     })
   })
 }
+// Una copia rota (se quedó sin memoria, «abort», o se trabó) no se vuelve a usar: se cierra y sus trozos pasan a otra.
+function romperModelo(m, e) {
+  if (m.muerto) return
+  m.muerto = true
+  try { m.worker.terminate() } catch {}
+  for (const w of [...m.activos]) w.fallar(e)
+  REG.copiasRotas = (REG.copiasRotas || 0) + 1
+  console.warn('copia rota', MODELOS.indexOf(m), e.message)
+}
+
+// Prueba de velocidad: 2 s de un sonido de prueba (ruido suave y un tono) por una copia. El tiempo lo pone sobre todo
+// la red neuronal del modelo, que hace el mismo trabajo con cualquier sonido; por eso sirve para medir el equipo.
+async function medirVelocidad(modelo) {
+  const rate = 16000, seg = 2, x = new Float32Array(rate * seg)
+  let s = 12345
+  for (let i = 0; i < x.length; i++) { s = (s * 1103515245 + 12345) & 0x7fffffff; x[i] = (s / 0x7fffffff - 0.5) * 0.2 + 0.1 * Math.sin((i * 2 * Math.PI * 220) / rate) }
+  const rec = nuevoReconocedor(modelo, rate)
+  const t = performance.now()
+  for (let k = 0; k < x.length; k += rate / 2) rec.aceptar(x.subarray(k, k + rate / 2), rate)
+  await rec.terminar()
+  modelo.segundos = 0; PROG.hecho = 0
+  return Math.round(((performance.now() - t) / 1000 / seg) * 100) / 100
+}
+
 async function cargarModelo() {
   const t0 = performance.now()
-  const { n, como } = elegirNucleos()
   let base = 'Descargando y preparando el modelo de voz (unos 40 MB; la primera vez puede tardar)…'
   $('estado').textContent = base
   const reloj = setInterval(() => {
@@ -197,38 +240,92 @@ async function cargarModelo() {
   const url = new URL('modelo-es.tar.gz', location.href).href
   const fallos = []
   try {
-    // La primera copia descarga el modelo y lo guarda en el navegador; las demás lo leen de ahí, a la vez.
+    // La primera copia descarga el modelo y lo guarda en el navegador; las demás lo leen de ahí.
     MODELOS = [await abrirModelo(url)]
-    if (n > 1) {
-      base = `Preparando ${n} copias del modelo, una por núcleo…`
-      const otros = await Promise.allSettled(Array.from({ length: n - 1 }, () => abrirModelo(url)))
-      for (const r of otros) r.status === 'fulfilled' ? MODELOS.push(r.value) : fallos.push(String(r.reason && r.reason.message || r.reason))
+    base = 'Midiendo la velocidad de este equipo…'
+    const velocidad = await medirVelocidad(MODELOS[0])
+    Object.assign(CONF, decidir(velocidad))
+    if (CONF.copias > 1) {
+      base = `Preparando ${CONF.copias} copias del modelo…`
+      const faltan = CONF.copias - 1
+      if ((navigator.deviceMemory || 4) <= 2) {
+        // Con poca memoria, de una en una: así no se juntan varias cargas a la vez.
+        for (let k = 0; k < faltan; k++) { try { MODELOS.push(await abrirModelo(url)) } catch (e) { fallos.push(e.message); break } }
+      } else {
+        const otros = await Promise.allSettled(Array.from({ length: faltan }, () => abrirModelo(url)))
+        for (const r of otros) r.status === 'fulfilled' ? MODELOS.push(r.value) : fallos.push(String((r.reason && r.reason.message) || r.reason))
+      }
     }
     clearInterval(reloj)
+    CONF.leyendo = Math.min(CONF.leyendo, MODELOS.length)
     const s = (performance.now() - t0) / 1000
-    REG.modelo = { segundosCarga: Math.round(s * 10) / 10, nucleosPedidos: n, nucleosListos: MODELOS.length, como, fallos }
-    $('estado').textContent = `Listo: el modelo cargó en ${s.toFixed(1)} s y trabaja con ${MODELOS.length} ${MODELOS.length === 1 ? 'núcleo' : 'núcleos'} a la vez.` + (fallos.length ? ` (${fallos.length} copia(s) no cargaron: ${fallos[0]})` : '')
+    REG.modelo = { segundosCarga: Math.round(s * 10) / 10, velocidad: CONF.velocidad, copias: MODELOS.length, copiasPedidas: CONF.copias, leyendo: CONF.leyendo, como: CONF.como, fallos }
+    const veces = CONF.velocidad > 0 ? 1 / CONF.velocidad : 0
+    $('estado').textContent = `Listo en ${s.toFixed(1)} s. Este equipo revisa la voz ${veces >= 1 ? `${veces.toFixed(1)} veces más rápido` : `${(1 / veces).toFixed(1)} veces más lento`} de lo que se habla: usará ${CONF.leyendo} ${CONF.leyendo === 1 ? 'núcleo' : 'núcleos'} mientras lees y ${MODELOS.length} al terminar.` + (fallos.length ? ` (${fallos.length} copia(s) no cargaron: ${fallos[0]})` : '')
     $('estado').className = 'estado ok'
+    mostrarRequisitos()
     $('leer').disabled = false
     $('copiar').disabled = false
     if (LOCAL) { $('autoBox').hidden = false; $('auto').disabled = false }
   } catch (e) {
     clearInterval(reloj)
-    REG.modelo = { error: String(e && e.message || e), segundos: Math.round((performance.now() - t0) / 1000), nucleosPedidos: n }
+    REG.modelo = { error: String((e && e.message) || e), segundos: Math.round((performance.now() - t0) / 1000) }
     $('copiar').disabled = false
     $('estado').textContent = 'No se pudo cargar el modelo de voz en este navegador: ' + (e && e.message ? e.message : e)
     $('estado').className = 'estado mal'
   }
-  $('nucleos').innerHTML = 'Probar con: ' + [1, 2, 3, 4].map((k) => {
-    const u = new URL(location.href); u.searchParams.set('nucleos', k)
-    return k === n ? `<b>${k}</b>` : `<a href="${u.href}">${k}</a>`
-  }).join(' · ') + ' núcleos. Si la página se cierra sola, prueba con menos.'
+  const enlace = (k, txt) => { const u = new URL(location.href); u.searchParams.delete('leyendo'); if (k) u.searchParams.set('nucleos', k); else u.searchParams.delete('nucleos'); return `<a href="${u.href}">${txt}</a>` }
+  $('nucleos').innerHTML = 'Probar con: ' + [enlace(0, 'automático'), ...[1, 2, 3, 4].map((k) => enlace(k, String(k)))].join(' · ') + ' copias. Si la página se cierra sola o sale «sin memoria», prueba con menos.'
 }
 
+// ── ¿Este equipo sirve para Voz? Requisitos mínimos (provisionales) ──────────
+// Lo que decide es la velocidad medida al abrir: cuántos segundos tarda UNA copia del modelo en revisar 1 s de voz.
+//   hasta 1,0 → «Funciona bien»: una copia sola va al ritmo de la lectura y el resultado sale casi al terminar.
+//   hasta 2,0 → «Funciona, con espera»: hacen falta 2 copias a la vez mientras se lee, y hay unos segundos de espera.
+//   más de 2,0 → «No alcanza»: aun repartiendo, se atrasa. El Galaxy A02s midió 3,0 a 3,4, con esperas de 15 a 38 s.
+// Además: al menos 2 GB de memoria (con 2 GB, 3 copias ya agotaron la memoria), y un navegador con WebAssembly,
+// micrófono en página segura (https), IndexedDB y audio web. Los números se ajustan con cada equipo que se pruebe.
+const REQ = { bien: 1.0, conEspera: 2.0, memoriaMinimaGB: 2 }
+function evaluarRequisitos() {
+  const falta = [], avisos = []
+  if (typeof WebAssembly !== 'object') falta.push('WebAssembly')
+  if (!window.isSecureContext || !(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)) falta.push('micrófono en página segura')
+  if (!window.indexedDB) falta.push('almacenamiento (IndexedDB)')
+  if (!(window.AudioContext || window.webkitAudioContext)) falta.push('audio web')
+  if (!window.AudioWorkletNode) avisos.push('no tiene AudioWorklet: usa la captura antigua, que puede perder audio')
+  const mem = navigator.deviceMemory || null, v = CONF.velocidad
+  let nivel, texto
+  if (falta.length) { nivel = 'no'; texto = 'No alcanza: al navegador le falta ' + falta.join(', ') + '.' }
+  else if (mem && mem < REQ.memoriaMinimaGB) { nivel = 'no'; texto = `No alcanza: tiene ${mem} GB de memoria y el mínimo es ${REQ.memoriaMinimaGB} GB.` }
+  else if (v == null) { nivel = 'sin-medir'; texto = 'No se pudo medir la velocidad de este equipo.' }
+  else if (v <= REQ.bien) { nivel = 'bien'; texto = `Funciona bien: revisa la voz al ritmo de la lectura o más rápido (${v.toFixed(2)} s por segundo de voz; el máximo para «bien» es ${REQ.bien}).` }
+  else if (v <= REQ.conEspera) { nivel = 'espera'; texto = `Funciona, con espera: revisa la voz ${v.toFixed(1)} veces más lento de lo que se habla; reparte el trabajo y al terminar hay unos segundos de espera (máximo ${REQ.conEspera}).` }
+  else { nivel = 'no'; texto = `No alcanza: revisa la voz ${v.toFixed(1)} veces más lento de lo que se habla; el máximo es ${REQ.conEspera}. La espera tras «Terminé» sería larga.` }
+  if (mem && mem <= 2 && nivel !== 'no') avisos.push('con 2 GB de memoria solo caben 2 copias del modelo')
+  if (!mem) avisos.push('el navegador no dice cuánta memoria tiene el equipo (pasa en Safari)')
+  return { nivel, texto, velocidad: v, memoriaGB: mem, falta, avisos, umbrales: REQ }
+}
+function mostrarRequisitos() {
+  const r = (REG.requisitos = evaluarRequisitos())
+  $('requisitos').className = 'req ' + r.nivel
+  $('requisitos').innerHTML = `<b>¿Este equipo sirve para Voz?</b> ${r.texto}` + (r.avisos.length ? `<br><span class="mini">Ojo: ${r.avisos.join('; ')}.</span>` : '')
+}
+// El modelo del celular: Chrome lo esconde en el texto del navegador («K»), pero lo da si se le pide.
+async function modeloDelEquipo() {
+  try {
+    if (navigator.userAgentData && navigator.userAgentData.getHighEntropyValues) {
+      const h = await navigator.userAgentData.getHighEntropyValues(['model', 'platformVersion'])
+      if (h.model) return h.model
+    }
+  } catch {}
+  const m = navigator.userAgent.match(/Android [\d.]+; ([^;)]+?)(?: Build|\))/)
+  return m && m[1] !== 'K' ? m[1] : null
+}
+modeloDelEquipo().then((mod) => { if (mod) { REG.equipo.modelo = mod; $('equipo').textContent += ` · modelo: ${mod}` } })
+
 // ── Un reconocedor por trozo de lectura ───────────────────────────────────────
-// El worker de vosk-browser responde a CADA trozo de audio con un evento («result» o «partialresult»), en orden;
-// así que cuando llegaron tantos eventos como trozos se mandaron, el siguiente «result» es el final que pidió
-// retrieveFinalResult. Con eso también se sabe cuánto audio le falta revisar a cada copia del modelo.
+// El worker de vosk-browser responde a CADA envío de audio con un evento («result» o «partialresult»), en orden;
+// así que cuando llegaron tantos eventos como envíos, el siguiente «result» es el final que pidió retrieveFinalResult.
 const PROG = { total: 0, hecho: 0 }
 function nuevoReconocedor(modelo, rate, onParcial) {
   const rec = new modelo.KaldiRecognizer(rate)
@@ -240,7 +337,7 @@ function nuevoReconocedor(modelo, rate, onParcial) {
     aceptar(buf, r) {
       if (listo) return
       if (modelo.pend <= 0.01) modelo.ultimo = performance.now()
-      enviados++; const s = buf.length / r; cola.push(s); modelo.pend += s; PROG.total += s
+      enviados++; const s = buf.length / r; cola.push(s); modelo.pend += s
       rec.acceptWaveformFloat(buf, r)
     },
     terminar() {
@@ -250,7 +347,7 @@ function nuevoReconocedor(modelo, rate, onParcial) {
     fallar(e) {
       if (listo) return
       listo = true; error = e; modelo.activos.delete(w)
-      while (cola.length) vuelta()
+      while (cola.length) { const s = cola.shift(); modelo.pend -= s }
       if (rechazar) rechazar(e)
     },
   }
@@ -271,7 +368,12 @@ function nuevoReconocedor(modelo, rate, onParcial) {
     recibidos++; vuelta()
     if (onParcial) onParcial(m.result.partial)
   })
-  rec.on('error', (m) => w.fallar(new Error((m && m.error) || 'error del reconocedor')))
+  rec.on('error', (m) => {
+    const msg = (m && m.error) || 'error del reconocedor'
+    // «abort» o «RuntimeError» = la copia se quedó sin memoria o se rompió: no se vuelve a usar.
+    if (/abort|RuntimeError|memory/i.test(msg)) romperModelo(modelo, new Error('una copia se quedó sin memoria'))
+    w.fallar(new Error(msg.split('\n')[0]))
+  })
   modelo.activos.add(w)
   return w
 }
@@ -279,47 +381,66 @@ function nuevoReconocedor(modelo, rate, onParcial) {
 // ── Cortar la lectura en las pausas y repartir los trozos ─────────────────────
 // Se mide el volumen de cada bloque de audio (unos 85 ms). Un bloque es «pausa» si queda muy por debajo de la voz de
 // los últimos segundos: menos del 12 % de los bloques más fuertes y menos de 4 veces el ruido de fondo. Cuando el
-// trozo ya tiene 2,5 s y llega una pausa de 0,3 s (0,15 s después de 8 s), el corte se hace al volver la voz: el
-// silencio queda en el trozo viejo y la palabra nueva empieza entera en el trozo nuevo. A los 15 s se corta igual.
-// Cada trozo guarda su audio: si la copia del modelo que lo revisa se traba, se revisa de nuevo en otra.
-// Al reconocedor el audio se le manda de medio segundo en medio segundo: en el navegador cada envío tiene un costo
-// fijo, y con bloques de 85 ms el proceso tardaba el doble.
-const ENVIO_S = 0.5
+// trozo ya tiene 2,5 s y llega una pausa de 0,3 s (0,15 s después de 8 s), el corte se hace al volver la voz, y el
+// trozo nuevo empieza 0,3 s antes, para no perder el comienzo suave de la palabra (como la «s» de «semilla»).
+// A los 15 s se corta igual.
+// Los trozos esperan en fila y cada copia libre toma el siguiente: mientras se lee trabajan CONF.leyendo copias, y al
+// tocar «Terminé», todas. Cada copia revisa un solo trozo a la vez (así ocupa menos memoria). Si una copia falla, el
+// trozo vuelve a la fila y lo toma otra; cada trozo guarda su audio para eso.
+const ENVIO_S = 0.5, PREVIO_S = 0.3
 function unir(bs) { const n = bs.reduce((a, b) => a + b.length, 0), o = new Float32Array(n); let k = 0; for (const b of bs) { o.set(b, k); k += b.length } return o }
 function percentil(xs, p) { const s = [...xs].sort((a, b) => a - b); return s[Math.floor(p * (s.length - 1))] || 0 }
-const vivos = () => MODELOS.filter((m) => !m.muerto)
+let LECTOR = null
 function nuevoLector(rate, onParcial) {
-  const piezas = []
-  let actual = null, tiempo = 0, silencio = 0, cortarAlHablar = false, ultimo = -1
-  const hist = []
-  const asignar = (p) => {
-    const ms = vivos()
-    if (!ms.length) throw new Error('no queda ninguna copia del modelo funcionando')
-    const modelo = ms.reduce((a, b) => (b.pend < a.pend ? b : a))
-    p.modelo = MODELOS.indexOf(modelo)
-    p.rec = nuevoReconocedor(modelo, rate, (t) => { if (p.i >= ultimo) { ultimo = p.i; onParcial && onParcial(t) } })
-    const paso = Math.round(rate * ENVIO_S), todo = unir(p.bloques.slice(0, p.enviados))
-    for (let k = 0; k < todo.length; k += paso) p.rec.aceptar(todo.subarray(k, k + paso), rate)
-  }
+  const piezas = [], ocupado = new Map(), hist = []
+  let actual = null, tiempo = 0, silencio = 0, cortarAlHablar = false, ultimo = -1, fase = 'leyendo', errorFinal = null
+  const permitidos = () => { const v = vivos(); return fase === 'leyendo' ? v.slice(0, CONF.leyendo) : v }
   const enviar = (p, todos) => {
-    const sinEnviar = p.bloques.length - p.enviados
-    const seg = p.bloques.slice(p.enviados).reduce((a, b) => a + b.length, 0) / rate
-    if (!sinEnviar || (!todos && seg < ENVIO_S)) return
-    p.rec.aceptar(unir(p.bloques.slice(p.enviados)), rate)
+    if (!p.rec) return
+    const nuevos = p.bloques.slice(p.enviados)
+    if (!nuevos.length) return
+    if (!todos && nuevos.reduce((a, b) => a + b.length, 0) / rate < ENVIO_S) return
+    p.rec.aceptar(unir(nuevos), rate); p.enviados = p.bloques.length
+  }
+  const finalizar = (p) => {
+    const modelo = p.modelo
+    p.rec.terminar().then((r) => {
+      ocupado.delete(modelo); p.resolver(r); despachar()
+    }, (e) => {
+      if (ocupado.get(modelo) === p) ocupado.delete(modelo)
+      p.rec = null; p.intentos++; p.ultimoError = e.message
+      if (p.intentos > 3 || !vivos().length) p.rechazar(new Error(vivos().length ? e.message : 'no queda ninguna copia del modelo funcionando (falta memoria)'))
+      else despachar()
+    })
+  }
+  const asignar = (p, modelo) => {
+    ocupado.set(modelo, p); p.modelo = modelo; p.copia = MODELOS.indexOf(modelo)
+    p.rec = nuevoReconocedor(modelo, rate, (t) => { if (p.i >= ultimo) { ultimo = p.i; onParcial && onParcial(t) } })
+    const paso = Math.round(rate * ENVIO_S), todo = unir(p.bloques)
+    for (let k = 0; k < todo.length; k += paso) p.rec.aceptar(todo.subarray(k, k + paso), rate)
     p.enviados = p.bloques.length
+    if (p.cerrada) finalizar(p)
   }
-  const abrir = () => { actual = { i: piezas.length, inicio: tiempo, dur: 0, bloques: [], enviados: 0, intentos: 0 }; piezas.push(actual); asignar(actual) }
-  const resultadoDe = async (p) => {
-    for (;;) {
-      try { return await p.rec.terminar() } catch (e) {
-        p.intentos++
-        if (p.intentos > 2 || !vivos().length) throw e
-        asignar(p)
-      }
+  const despachar = () => {
+    for (const m of permitidos()) {
+      if (ocupado.has(m)) continue
+      const p = piezas.find((x) => !x.rec && !x.hecha && !x.perdida)
+      if (!p) return
+      asignar(p, m)
     }
+    if (!vivos().length) for (const p of piezas) if (!p.hecha && !p.perdida) { p.perdida = true; p.rechazar(new Error('no queda ninguna copia del modelo funcionando (falta memoria)')) }
   }
-  const cerrar = () => { enviar(actual, true); actual.promesa = resultadoDe(actual); actual.promesa.catch(() => {}); actual = null; cortarAlHablar = false; silencio = 0 }
-  return {
+  const abrir = (previos) => {
+    const dur = previos.reduce((a, b) => a + b.length, 0) / rate
+    const p = { i: piezas.length, inicio: tiempo - dur, dur, bloques: [...previos], enviados: 0, intentos: 0, rec: null, cerrada: false, hecha: false }
+    p.promesa = new Promise((res, rej) => { p.resolver = (r) => { p.hecha = true; res(r) }; p.rechazar = (e) => { p.perdida = true; rej(e) } })
+    p.promesa.catch(() => {})
+    piezas.push(p); actual = p
+    despachar()
+  }
+  const cerrar = (p) => { p.cerrada = true; if (p.rec) { enviar(p, true); finalizar(p) } }
+  const ultimos = (p, seg) => { const out = []; let s = 0; for (let k = p.bloques.length - 1; k >= 0 && s < seg; k--) { out.unshift(p.bloques[k]); s += p.bloques[k].length / rate } return out }
+  const lector = {
     piezas,
     trozo(buf) {
       if (!buf.length) return 0
@@ -329,34 +450,30 @@ function nuevoLector(rate, onParcial) {
       const umbral = Math.max(0.003, Math.min(percentil(hist, 0.9) * 0.12, percentil(hist, 0.1) * 4))
       const callado = rms < umbral
       const dur = buf.length / rate
-      if (actual && cortarAlHablar && !callado) cerrar()
-      if (!actual) abrir()
-      actual.bloques.push(buf); enviar(actual, false); actual.dur += dur; tiempo += dur
+      if (actual && cortarAlHablar && !callado) { const prev = ultimos(actual, PREVIO_S); cerrar(actual); abrir(prev); cortarAlHablar = false; silencio = 0 }
+      if (!actual) abrir([])
+      actual.bloques.push(buf); enviar(actual, false); actual.dur += dur; tiempo += dur; PROG.total = tiempo
       silencio = callado ? silencio + dur : 0
       if (!cortarAlHablar && actual.dur >= 2.5 && silencio >= (actual.dur < 8 ? 0.3 : 0.15)) cortarAlHablar = true
-      if (actual.dur >= 15) cerrar()
+      if (actual.dur >= 15) { cerrar(actual); actual = null; cortarAlHablar = false; silencio = 0 }
       return rms
     },
     async terminar() {
-      if (actual) cerrar()
+      if (actual) { cerrar(actual); actual = null }
+      fase = 'revisando'
+      despachar()
       const rs = await Promise.all(piezas.map((g) => g.promesa))
       const words = rs.flatMap((r, k) => r.words.map((x) => ({ ...x, start: x.start + piezas[k].inicio, end: x.end + piezas[k].inicio })))
       return { texto: rs.map((r) => r.texto).filter(Boolean).join(' ').trim(), words, segundosAudio: tiempo, reintentos: piezas.reduce((a, p) => a + p.intentos, 0) }
     },
   }
+  LECTOR = lector
+  return lector
 }
-// Vigilante: si una copia tiene audio pendiente y no responde en 15 s, se trabó. Se cierra y sus trozos pasan a otra.
+// Vigilante: si una copia tiene audio pendiente y no responde en 15 s, se trabó: se cierra y sus trozos pasan a otra.
 setInterval(() => {
   const ahora = performance.now()
-  for (const m of vivos()) {
-    if (m.pend > 0.01 && ahora - m.ultimo > 15000) {
-      m.muerto = true
-      try { m.worker.terminate() } catch {}
-      const e = new Error('una copia del modelo se trabó y se cerró')
-      for (const w of [...m.activos]) w.fallar(e)
-      console.warn('copia trabada', MODELOS.indexOf(m))
-    }
-  }
+  for (const m of vivos()) if (m.pend > 0.01 && ahora - m.ultimo > 15000) romperModelo(m, new Error('una copia del modelo se trabó y se cerró'))
 }, 2000)
 
 // ── Captura del micrófono ─────────────────────────────────────────────────────
@@ -451,7 +568,8 @@ async function terminar() {
     clearInterval(reloj)
     m.ctx.close()
     $('micEstado').textContent = 'No se pudo revisar la lectura: ' + e.message
-    REG.lecturas.push({ texto: TEXTOS[m.idx].id, error: e.message, nucleos: MODELOS.length })
+    if (/memoria/.test(e.message)) $('micEstado').textContent += '. Prueba con menos copias (enlaces de arriba).'
+    REG.lecturas.push({ texto: TEXTOS[m.idx].id, error: e.message, copias: MODELOS.length, leyendo: CONF.leyendo, copiasRotas: REG.copiasRotas || 0 })
     $('leer').textContent = 'Empezar a leer'; $('leer').disabled = false
     return
   }
@@ -467,7 +585,7 @@ async function terminar() {
   $('resultado').innerHTML =
     `<div class="kpis"><div><b>${prec} %</b>palabras bien</div><div><b>${pcpm}</b>palabras correctas por minuto</div>` +
     `<div><b>${espera.toFixed(1)} s</b>en revisar tras «Terminé»</div></div>` + pintarComparacion(c) +
-    `<p class="mini">Lo que oyó: «${fin.texto || '(nada)'}» · ${m.lector.piezas.length} trozos repartidos en ${MODELOS.length} ${MODELOS.length === 1 ? 'núcleo' : 'núcleos'}.</p>`
+    `<p class="mini">Lo que oyó: «${fin.texto || '(nada)'}» · ${m.lector.piezas.length} trozos; ${CONF.leyendo} ${CONF.leyendo === 1 ? 'núcleo' : 'núcleos'} mientras leías y ${vivos().length} al terminar.</p>`
   $('parcial').textContent = ''
   $('micEstado').textContent = ''
   $('leer').textContent = 'Empezar a leer'
@@ -475,11 +593,11 @@ async function terminar() {
   REG.lecturas.push({
     texto: t.id, oido: fin.texto, precision: prec, pcpm,
     segundosHablando: Math.round(habla * 10) / 10, esperaTrasTermine: Math.round(espera * 10) / 10,
-    nucleos: MODELOS.length, trozos: m.lector.piezas.length, reintentos: fin.reintentos, captura: m.cap.metodo, hz: m.ctx.sampleRate,
+    copias: MODELOS.length, leyendo: CONF.leyendo, velocidad: CONF.velocidad, copiasRotas: REG.copiasRotas || 0, trozos: m.lector.piezas.length, reintentos: fin.reintentos, captura: m.cap.metodo, hz: m.ctx.sampleRate,
     // Si el audio recibido es bastante menos que el tiempo de reloj, el micrófono perdió pedazos.
     segundosReloj: Math.round(segReloj * 10) / 10, segundosAudioRecibido: Math.round(segAudio * 10) / 10,
     atrasoAlTerminar: Math.round(pendienteAlTerminar * 10) / 10,
-    segundosPorNucleo: MODELOS.map((x) => Math.round(x.segundos * 10) / 10),
+    segundosPorCopia: MODELOS.map((x) => Math.round(x.segundos * 10) / 10),
     ...(m.simulado ? { simulado: m.simulado.id } : {}),
   })
   MODELOS.forEach((x) => { x.segundos = 0 })
@@ -512,8 +630,8 @@ async function auto() {
     filas.push({ id: a.id, version: a.version, segundosAudio: Math.round(buf.duration * 10) / 10, segundosProceso: Math.round(proc * 100) / 100, trozos: lector.piezas.length, reintentos: fin.reintentos, bien: c.bien, palabras: c.total, oido: fin.texto, palabrasConTiempo: fin.words })
   }
   await ctx.close()
-  REG.auto = { nucleos: MODELOS.length, audios: filas.length, segundosAudio: Math.round(totA), segundosProceso: Math.round(totP * 10) / 10, segundosPorSegundoDeAudio: Math.round((totP / totA) * 1000) / 1000, filas }
-  $('autoEstado').textContent = `Listo: ${Math.round(totA)} s de audio en ${totP.toFixed(1)} s (${(totP / totA).toFixed(3)} s por segundo de audio) con ${MODELOS.length} núcleos.`
+  REG.auto = { copias: MODELOS.length, leyendo: CONF.leyendo, velocidad: CONF.velocidad, audios: filas.length, segundosAudio: Math.round(totA), segundosProceso: Math.round(totP * 10) / 10, segundosPorSegundoDeAudio: Math.round((totP / totA) * 1000) / 1000, filas }
+  $('autoEstado').textContent = `Listo: ${Math.round(totA)} s de audio en ${totP.toFixed(1)} s (${(totP / totA).toFixed(3)} s por segundo de audio) con ${MODELOS.length} copias (${CONF.leyendo} mientras llega el audio).`
   $('autoTabla').innerHTML = '<table><tr><th>Audio</th><th>Audio (s)</th><th>Proceso (s)</th><th>Trozos</th><th>Bien</th></tr>' +
     filas.map((f) => `<tr><td>${f.id}</td><td>${f.segundosAudio}</td><td>${f.segundosProceso}</td><td>${f.trozos}</td><td>${f.bien} de ${f.palabras}</td></tr>`).join('') + '</table>'
   $('auto').disabled = false
@@ -521,7 +639,7 @@ async function auto() {
 $('auto').onclick = () => auto()
 
 $('copiar').onclick = async () => {
-  const txt = JSON.stringify({ equipo: REG.equipo, modelo: REG.modelo, lecturas: REG.lecturas, auto: REG.auto && { ...REG.auto, filas: undefined } }, null, 1)
+  const txt = JSON.stringify({ equipo: REG.equipo, requisitos: REG.requisitos && { nivel: REG.requisitos.nivel, velocidad: REG.requisitos.velocidad, falta: REG.requisitos.falta, avisos: REG.requisitos.avisos }, modelo: REG.modelo, lecturas: REG.lecturas, auto: REG.auto && { ...REG.auto, filas: undefined } }, null, 1)
   try { await navigator.clipboard.writeText(txt); $('copiado').textContent = 'Copiado.' } catch { $('copiado').textContent = txt }
 }
 
